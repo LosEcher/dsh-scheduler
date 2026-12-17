@@ -98,10 +98,25 @@ test('collectKnownDeliveryPrefixes：并集、排自己、剔空、容忍非数�
 
 test('Config / resolveConfig 都带同一份默认前缀（单一真源）', () => {
   const { Config, resolveConfig, DEFAULT_EXTERNAL_DELIVERY_PREFIXES } = mod
-  assert.deepEqual(DEFAULT_EXTERNAL_DELIVERY_PREFIXES, ['health-alerts-', 'los-task-digest:'])
+  // 至少含既有的两类外部写者 + 2026-12-15 体检实证的 4 类（los daily/feed 的 stray 假红）
+  for (const p of ['health-alerts-', 'los-task-digest:', 'los-memory-dw-observe-', 'memory-inject-observe-', 'memory-console-', 'los-task:']) {
+    assert.ok(DEFAULT_EXTERNAL_DELIVERY_PREFIXES.includes(p), `默认前缀缺 ${p}`)
+  }
+  assert.equal(new Set(DEFAULT_EXTERNAL_DELIVERY_PREFIXES).size, DEFAULT_EXTERNAL_DELIVERY_PREFIXES.length)
   // schemastery .default() 存的是字面量：schema 默认与运行时回落必须是同一份内容
   assert.deepEqual(Config({}).externalDeliveryPrefixes, DEFAULT_EXTERNAL_DELIVERY_PREFIXES)
   assert.deepEqual(resolveConfig({}).externalDeliveryPrefixes, DEFAULT_EXTERNAL_DELIVERY_PREFIXES)
+})
+
+test('2026-12-04 事故形态：memory-inject-observe / memory-console 豁免，同族自造键仍然红', () => {
+  withStateDir({
+    'mi.sent': 'memory-inject-observe-2026120408',
+    'mc.sent': 'memory-console-2026-11-23-primary_review_backlog,primary_reviews_pending',
+    'me.sent': 'feed-20261201-0900', // 不在任何外部写者前缀里 → 仍判越界
+  }, (dir) => {
+    const prefixes = mod.collectKnownDeliveryPrefixes([], 'job-a', mod.DEFAULT_EXTERNAL_DELIVERY_PREFIXES)
+    assert.deepEqual(mod.findStrayDeliveries(dir, DELIVERY_KEY, SINCE, prefixes), ['feed-20261201-0900'])
+  })
 })
 
 test('resolveConfig：显式配置覆盖默认；空数组=有意关闭豁免；脏值被过滤', () => {

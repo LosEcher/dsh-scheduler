@@ -86,6 +86,38 @@ export const inject = ['webServer', 'agents']
 export const DEFAULT_EXTERNAL_DELIVERY_PREFIXES = [
   'health-alerts-',
   'los-task-digest:',
+  // 2026-12-15 体检 §2：delivery_stray 仍是 los 日报/feed 的失败模式之一。
+  // 近 30 天 8 次里有 4 次不是 agent 自造，而是**别的写者**在本次 run 期间
+  // 往同一个 .feishu-push 目录写了自己的键：
+  //   los-memory-dw-observe-*   （11-23 los 日报）
+  //   memory-inject-observe-*   （12-04 los 日报）
+  //   memory-console-*          （11-23 feed）
+  //   los-task:<id>:<status>:*  （11-22 需求入口周报）
+  // 这批默认值 = 近 30 天 .feishu-push 台账里、**不属于任何调度作业交付键族**
+  // 的高频键前缀（实测：`ls ~/.dsh/scheduler-reports/.feishu-push`）。
+  // 只豁免这些「别的写者」的家族；本次注入的 deliveryKey 仍必须出现，
+  // 同族里 agent 自造的键（如 feed-digest-20261205-0837）仍然算越界。
+  'los-task:',
+  'los-memory-dw-observe-',
+  'memory-inject-observe-',
+  'memory-console-',
+  'wechatdp-retention:',
+  'wechatdp-observe:',
+  'nightly-pending-',
+  'disk-guard-',
+  'fleet-recovered-',
+  'fleet-fail-',
+  'probe-watch-delivery-',
+  'probe-watch-alive-',
+  'free-model-watch:',
+  'delivery-audit-',
+  'lot2-metrics-',
+  'snell-probe-',
+  'dsh-boot-drift-',
+  'dsh-watchdog-',
+  'plugin-log-freshness-',
+  'autodispatch-upgrade-',
+  'kc-check-',
 ]
 
 // schemastery `.default()` stores the argument AS-IS (a literal): a factory
