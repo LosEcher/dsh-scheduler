@@ -33,11 +33,45 @@ import { renderModelOverridePatch } from './lib/model-override.mjs'
 import { computeProgress, dateVars } from './lib/progress-hash.mjs'
 import { countsOf, healthOf } from './lib/job-health.mjs'
 import {
-  classifyFailure, isEnvironmentFailure, describeFailureKind, missingCredential, FAILURE_KINDS,
+  classifyFailure, isEnvironmentFailure, describeFailureKind, missingCredential,
+  credentialEnvFor, FAILURE_KINDS,
 } from './lib/failure-class.mjs'
 import {
   channelRegistryPath, readChannelRegistry, requiredChannelsFor, evaluateChannelGate,
 } from './lib/channel-gate.mjs'
+
+/**
+ * 子进程基础环境：**按名称过滤**（不是全量白名单）——不把宿主里名字含
+ * KEY/PASSWORD/SECRET/TOKEN 的变量和所有 `DSH_*` 隐式带给子进程，其余普通
+ * 变量（PATH/HOME/代理等）默认继承。需要某个 `DSH_*` 的调用点必须显式加入
+ * （例如 `DSH_HOME`、`DSH_ENV_FILE`）；选定 route 声明的凭据变量由
+ * `headlessEnvFor()` 显式加回 headless 环境，不在这里按名字猜。
+ */
+const SENSITIVE_CHILD_ENV = /KEY|PASSWORD|SECRET|TOKEN/i
+
+function childBaseEnv(parent = process.env) {
+  const env = {}
+  for (const [key, value] of Object.entries(parent)) {
+    if (value === undefined) continue
+    if (SENSITIVE_CHILD_ENV.test(key)) continue
+    if (key.startsWith('DSH_')) continue
+    env[key] = value
+  }
+  return env
+}
+
+/**
+ * headless 子进程的完整环境：名称过滤后的最小基础环境 + 选定 route 声明的
+ * 凭据变量（显式白名单，只取该 route 真正需要的那些）。
+ *
+ * **预检与 spawn 必须共用这一份结果**：`missingCredential(runModel, headlessEnv)`
+ * 检查的就是将要传给 spawn 的同一个对象，因此不会再出现"宿主有凭据 ⇒ 预检
+ * 通过，但子进程拿不到"的分叉。assert 与告警脚本不使用本函数 —— 它们保持
+ * 最小环境（路线凭据只给真正需要它的 headless 进程）。
+ */
+function headlessEnvFor(runModel, baseEnv, parent = process.env) {
+  return { ...baseEnv, ...credentialEnvFor(runModel, parent) }
+}
 
 /** 插件版本（/plugins/<id>/status 约定用；读 package.json，失败返回 null）。 */
 function pluginVersion() {
@@ -1117,13 +1151,13 @@ export function apply(ctx, config) {
   // ---- executor -------------------------------------------------------------
 
   /**
-   * Per-run model override: copy the user settings.yaml, replace the
-   * agent-default-model section with the job's selection, and write a tiny
-   * cordis patch that points the settings-file row at the copy. Headless
-   * inherits the harness-wide settings doc, so an in-place edit would leak
-   * into concurrent runs and the web host — a private copy keeps the override
-   * scoped to exactly this run. Returns null when the job has no model or the
-   * source cannot be patched safely (the run then uses the default model).
+   * Per-run model override: write a tiny cordis patch that overrides
+   * `agent-default-model` with the job's selection. Returns `{ patchPath }`.
+   *
+   * **失败时必须抛错，不得返回 null**：调用方对显式声明的模型要据此在 spawn
+   * 前明确 failed；否则不传 `--patch` 会落到默认模型，但凭据预检/注入仍按
+   * 原选定 route 计算，造成凭据错配（2026-12-29 GPT-6.3 复审）。
+   * 未声明 model 的作业不调用本函数，统一沿用 headless 默认模型。
    */
   function prepareModelOverride(model, runId) {
     const tmpDir = join(cfg.dataDir, 'tmp')
@@ -1131,16 +1165,18 @@ export function apply(ctx, config) {
     let text
     try {
       text = renderModelOverridePatch(model)
-    } catch {
-      // provider/model 不合法 ⇒ 明确降级为"用默认模型"，而不是写一个坏 patch。
-      return null
+    } catch (error) {
+      throw new Error(
+        `cannot render model override patch for ${model?.provider ?? '?'}/${model?.model ?? '?'}: `
+        + renderThrown(error),
+      )
     }
     try {
       mkdirSync(tmpDir, { recursive: true })
       writeFileSync(patchPath, text, { mode: 0o600 })
-    } catch {
+    } catch (error) {
       try { unlinkSync(patchPath) } catch { /* ignore */ }
-      return null
+      throw new Error(`cannot write model override patch ${patchPath}: ${renderThrown(error)}`)
     }
     return { patchPath }
   }
@@ -1218,7 +1254,9 @@ export function apply(ctx, config) {
     const deadlineMs = Date.now() + runBudgetMs
     const budget = { budgetMs: runBudgetMs, deadlineAt: new Date(deadlineMs).toISOString() }
     const runEnv = {
-      ...process.env,
+      ...childBaseEnv(),
+      ...(process.env.DSH_HOME ? { DSH_HOME: process.env.DSH_HOME } : {}),
+      ...(process.env.DSH_ENV_FILE ? { DSH_ENV_FILE: process.env.DSH_ENV_FILE } : {}),
       DSH_SCHED_JOB_ID: job.id,
       DSH_SCHED_RUN_KEY: runKey,
       DSH_SCHED_DELIVERY_KEY: deliveryKey,
@@ -1310,8 +1348,24 @@ export function apply(ctx, config) {
     // attempt 1 runs the primary model; later attempts fall back along the
     // declared chain (see selectModelForAttempt), so a free primary channel
     // that fails transiently retries on the paid fallback instead of failing.
-    const runModel = selectModelForAttempt(job.model, attempt)
-    const modelOverride = runModel ? prepareModelOverride(runModel, runId) : null
+    // 未声明 model（job.model 缺省）⇒ runModel/modelOverride 都为 null，预检、
+    // 凭据选择与 spawn 全部走 headless 默认模型，不猜该 profile 的 route 凭据。
+    const runModel = job.model ? selectModelForAttempt(job.model, attempt) : null
+    let modelOverride = null
+    if (runModel) {
+      try {
+        modelOverride = prepareModelOverride(runModel, runId)
+      } catch (error) {
+        const message = `model override failed for ${runModel.provider}/${runModel.model}: ${renderThrown(error)}`
+        ctx.logger.error(
+          `[dsh-scheduler] run ${runId} ${message}; refusing to spawn headless with the default model `
+          + `while credentials were selected for "${runModel.provider}"; job "${job.name}" (${job.id})`,
+        )
+        clearKillTimers()
+        finish({ status: 'failed', startedAt, error: message })
+        return
+      }
+    }
     if (modelOverride) {
       ctx.logger.info(
         `[dsh-scheduler] run ${runId} model override ${runModel.provider}/${runModel.model}`
@@ -1346,7 +1400,12 @@ export function apply(ctx, config) {
     // 记 `skipped: missing_credential`，**不起子进程、不重试、不计入失败链**。
     // 只对显式声明了 model 的作业生效（默认 route 由 headless profile 决定，
     // scheduler 无从知道它读哪个变量 ⇒ 那时交给失败归因，绝不猜）。
-    const credGap = missingCredential(runModel, process.env)
+    //
+    // 同一份 headlessEnv 既用于预检、也用于下面的 spawn：headlessEnvFor 只把
+    // 该 route 声明白名单里、且宿主实际有值的变量从 process.env 显式带回；
+    // 无关凭据仍被 childBaseEnv 过滤。assert 仍用 runEnv（不含 route 凭据）。
+    const headlessEnv = headlessEnvFor(runModel, runEnv)
+    const credGap = missingCredential(runModel, headlessEnv)
     if (credGap) {
       ctx.logger.warn(
         `[dsh-scheduler] run ${runId} skipped: provider route "${credGap.provider}" needs `
@@ -1370,7 +1429,7 @@ export function apply(ctx, config) {
       renderPrompt(job.prompt, runKey, deliveryKey, budget),
     ], {
       cwd: workspace,
-      env: runEnv,
+      env: headlessEnv,
       stdio: ['ignore', 'pipe', 'pipe'],
     })
     child.stdout.on('data', (d) => { output = tail(output + d.toString('utf8')) })
@@ -1896,7 +1955,11 @@ export function apply(ctx, config) {
       try {
         const child = spawn('bash', [script, '--key', alertKey, '--max-chars', '500', text], {
           stdio: ['ignore', 'ignore', 'pipe'],
-          env: { ...process.env, FEISHU_PUSH_STATE_DIR: cfg.deliveryStateDir },
+          env: {
+            ...childBaseEnv(),
+            ...(process.env.DSH_ENV_FILE ? { DSH_ENV_FILE: process.env.DSH_ENV_FILE } : {}),
+            FEISHU_PUSH_STATE_DIR: cfg.deliveryStateDir,
+          },
         })
         let stderrTail = ''
         child.stderr.on('data', (d) => {

@@ -364,7 +364,8 @@ spawn(process.execPath,
 
   > 为什么是计数器而不是"预算闸门"：2026-10-28 实测定时作业只占 DSH 全部花费 ~2.2%、峰段全挪低谷的理论上限 ≈¥5/月 ⇒ 按钱设阈值的收益不成立（见 `dsfolder/BUDGET-CONTROLLED-SCHEDULING-2026-10-28.md`）。而 2026-08-18 的 fire→crash→restart→refire 循环把同一个过期 occurrence 触发了 10+ 次、推了 10+ 条重复消息 —— **依据是事故不是成本**；`deliveryKey` 幂等只能防"同一事件重复"，防不住"一天被触发 20 次不同 occurrence"。
 - **调度抖动（dispatch jitter，0.3.0）**：全局 `dispatchJitterMaxMs`（默认 180s，0 禁用）让每个定时任务在 cron 时刻后随机延迟 0-max 毫秒再执行——任务不再精确整点触发、彼此错开、避免与外部整点调度（如采集后端的 :00/:30 定时 run）撞车；单任务可用 `trigger.jitterMaxMs` 覆盖（0 即该任务不抖动）。手动触发与失败重试不走抖动（保持响应性）。
-- **每任务模型链（job.model，0.3.0）**：`model: {provider, model, reasoningEffort?, fallback?: [{provider, model, ...}]}` 让任务用指定模型执行（headless 经临时 settings 副本 + settings-file patch 注入，run 结束即清理）。`fallback` 为有序模型链：attempt 1 用主模型，后续 attempt 用 fallback 最后一项（切过去不再回来）——免费渠道（如 opencode-zen/hy3-free）做主渠道、付费渠道（deepseek-official）做兜底，免费渠道瞬态失败自动落到付费重试。未声明 model 的任务沿用 headless 默认模型。
+- **每任务模型链（job.model，0.3.0）**：`model: {provider, model, reasoningEffort?, fallback?: [{provider, model, ...}]}` 让任务用指定模型执行（headless 经临时 settings 副本 + settings-file patch 注入，run 结束即清理）。`fallback` 为有序模型链：attempt 1 用主模型，后续 attempt 用 fallback 最后一项（切过去不再回来）——免费渠道（如 opencode-zen/hy3-free）做主渠道、付费渠道（deepseek-official）做兜底，免费渠道瞬态失败自动落到付费重试。未声明 model 的任务沿用 headless 默认模型；显式指定 model 但 patch 渲染/写入失败时，本次 run 明确 `failed` 且不 spawn（不得静默退回默认模型导致凭据错配）。
+- **子进程环境隔离**：`childBaseEnv()` 采用**名称过滤**（不是全量白名单）——名字含 KEY/PASSWORD/SECRET/TOKEN 的变量与全部 `DSH_*` 不继承，普通变量（PATH/HOME/代理等）默认继承；headless 子进程另按选定 route 的声明**显式**注入所需凭据变量；assert 与告警脚本保持最小环境，不接收 route 凭据。
 - **结果投递**：任务配置 `deliverTo.sessionId` 时，运行结束后把结果摘要（renderDelivery）以 `createUserMessage` + `agent.followup` 注入该会话（须是本 web 实例的 live root agent）；目标不在线则台账记 `delivery.skipped`；
 - `harnessDir` 配置：可选；缺省自动发现 dsh CLI（env `DSH_HARNESS_DIR` → `~/.dsh/source/current` → profile 安装 `~/.dsh/profiles/node_modules/@deepseek-ai/dsh` → 报错提示）；`defaultWorkspace` 兜底为 `homedir()`（env `DSH_SCHEDULER_WORKSPACE` 优先）。
 

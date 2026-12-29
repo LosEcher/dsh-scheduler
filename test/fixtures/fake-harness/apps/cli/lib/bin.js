@@ -56,6 +56,49 @@ if (prompt.includes('__NOENV__')) {
   process.exit(0)
 }
 
+// 子进程环境：宿主凭据形状变量不得隐式透传；普通变量照常继承。
+if (prompt.includes('__ENVCHECK__')) {
+  if (process.env.CANARY_API_TOKEN) {
+    process.stderr.write('host credential leaked into child env: CANARY_API_TOKEN\n')
+    process.exit(9)
+  }
+  if (process.env.FAKE_ALLOWED !== 'ok') {
+    process.stderr.write('ordinary env variable was not inherited: FAKE_ALLOWED\n')
+    process.exit(9)
+  }
+  process.exit(0)
+}
+
+// 路由凭据环境：该 route 声明的凭据必须显式带回，无关凭据（即使宿主里有）
+// 仍不得透传；普通变量与必需的 run-context 也必须在场。
+if (prompt.includes('__CREDENV__')) {
+  const list = (name) => {
+    const m = new RegExp(`__CREDENV_${name}__:([A-Za-z0-9_,]+)`).exec(prompt)
+    return m ? m[1].split(',').filter(Boolean) : []
+  }
+  const expected = list('EXPECT')
+  const forbidden = list('FORBID')
+  const missing = expected.filter((k) => !process.env[k])
+  const leaked = forbidden.filter((k) => process.env[k] !== undefined)
+  if (missing.length) {
+    process.stderr.write(`route credential env missing: ${missing.join(',')}\n`)
+    process.exit(9)
+  }
+  if (leaked.length) {
+    process.stderr.write(`unrelated credential env leaked: ${leaked.join(',')}\n`)
+    process.exit(9)
+  }
+  if (process.env.FAKE_ALLOWED !== 'ok') {
+    process.stderr.write('ordinary env variable was not inherited: FAKE_ALLOWED\n')
+    process.exit(9)
+  }
+  if (!process.env.DSH_SCHED_RUN_KEY || !process.env.DSH_SCHED_JOB_ID) {
+    process.stderr.write('required DSH_SCHED_* run-context env missing\n')
+    process.exit(9)
+  }
+  process.exit(0)
+}
+
 // 回显收到的 prompt：用于断言「spawn 传给 agent 的是替换后的 prompt」。
 // 注意这只证明参数到位；真机上 prompt 是 agent 的唯一指令通道（bash 工具不继承
 // 进程 env），所以这正是幂等键到达推送点的端到端判据。

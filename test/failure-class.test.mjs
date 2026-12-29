@@ -6,7 +6,7 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import {
   classifyFailure, isEnvironmentFailure, describeFailureKind,
-  missingCredential, FAILURE_KINDS, ENVIRONMENT_KINDS, ROUTE_CREDENTIAL_ENV,
+  missingCredential, credentialEnvFor, FAILURE_KINDS, ENVIRONMENT_KINDS, ROUTE_CREDENTIAL_ENV,
 } from '../lib/failure-class.mjs'
 
 test('每个归因都在 FAILURE_KINDS 里（新增类别必须登记，否则下游筛选会静默漏掉）', () => {
@@ -107,4 +107,21 @@ test('负向控制：不认识的 provider / 没有 model ⇒ null（绝不因�
   assert.equal(missingCredential(null, {}), null)
   assert.equal(missingCredential(undefined, {}), null)
   assert.equal(missingCredential({}, { DEEPSEEK_API_KEY: '' }), null) // 无 provider 名 ⇒ 不判
+})
+
+test('credentialEnvFor：只取该 route 声明的凭据变量，无关凭据与空白值不取', () => {
+  assert.deepEqual(
+    credentialEnvFor({ provider: 'los' }, {
+      LOS_AUTH_TOKEN: 'fake-los-token',
+      DEEPSEEK_API_KEY: 'fake-deepseek-key',
+      CANARY_API_TOKEN: 'fake-canary',
+    }),
+    { LOS_AUTH_TOKEN: 'fake-los-token' },
+  )
+  assert.deepEqual(credentialEnvFor({ provider: 'los' }, { LOS_AUTH_TOKEN: '   ' }), {})
+  assert.deepEqual(credentialEnvFor({ provider: 'opencode-zen' }, {
+    OPENCODE_ZEN_API_KEY: 'fake-a', OPENCODE_API_KEY: 'fake-b',
+  }), { OPENCODE_ZEN_API_KEY: 'fake-a', OPENCODE_API_KEY: 'fake-b' })
+  assert.deepEqual(credentialEnvFor({ provider: 'my-custom-gateway' }, { MY_KEY: 'x' }), {})
+  assert.deepEqual(credentialEnvFor(null, { LOS_AUTH_TOKEN: 'x' }), {})
 })

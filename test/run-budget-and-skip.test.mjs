@@ -8,7 +8,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { pathToFileURL } from 'node:url'
-import { mkdtempSync } from 'node:fs'
+import { existsSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
@@ -80,6 +80,21 @@ async function waitFor(fn, timeoutMs = 15_000, intervalMs = 100) {
   }
 }
 
+function setTemporaryEnv(values) {
+  const saved = {}
+  for (const [key, value] of Object.entries(values)) {
+    saved[key] = Object.prototype.hasOwnProperty.call(process.env, key) ? process.env[key] : undefined
+    if (value === undefined) delete process.env[key]
+    else process.env[key] = value
+  }
+  return () => {
+    for (const [key, value] of Object.entries(saved)) {
+      if (value === undefined) delete process.env[key]
+      else process.env[key] = value
+    }
+  }
+}
+
 async function applyPlugin(t, cfg) {
   const { ctx } = makeCtx()
   const mod = await import(pluginHref)
@@ -102,6 +117,240 @@ test('预算契约：子进程拿到 budget env，且 prompt 占位符被替换�
   assert.match(done.outputHead, /seconds=10\b/)
   assert.doesNotMatch(done.outputHead, /\{\{DSH_SCHED_BUDGET_S\}\}/)
   assert.match(done.outputHead, /deadline=\d{4}-\d{2}-\d{2}T/)
+})
+
+test('子进程环境：宿主凭据形状变量不透传，普通变量照常继承', async (t) => {
+  const cfg = makeCfg()
+  const { store } = await applyPlugin(t, cfg)
+  process.env.CANARY_API_TOKEN = 'canary-secret'
+  process.env.FAKE_ALLOWED = 'ok'
+  try {
+    const job = makeJob({ prompt: '__ENVCHECK__', maxAttempts: 1 })
+    store.upsertJob(job)
+    const done = await waitFor(() => store.listRuns(job.id).find((r) => r.evt === 'finish'))
+    assert.equal(done.status, 'succeeded', done.error)
+  } finally {
+    delete process.env.CANARY_API_TOKEN
+    delete process.env.FAKE_ALLOWED
+  }
+})
+
+test('route 凭据环境：headless 只拿到该 route 声明的凭据，无关凭据仍被过滤', async (t) => {
+  const cfg = makeCfg()
+  const { store } = await applyPlugin(t, cfg)
+  const restore = setTemporaryEnv({
+    LOS_AUTH_TOKEN: 'fake-los-token',
+    DEEPSEEK_API_KEY: 'fake-deepseek-key',
+    CANARY_API_TOKEN: 'fake-canary',
+    FAKE_ALLOWED: 'ok',
+  })
+  try {
+    const job = makeJob({
+      prompt: '__CREDENV__ __CREDENV_EXPECT__:LOS_AUTH_TOKEN __CREDENV_FORBID__:DEEPSEEK_API_KEY,CANARY_API_TOKEN',
+      model: { provider: 'los', model: 'kimi' },
+      maxAttempts: 1,
+    })
+    store.upsertJob(job)
+    const done = await waitFor(() => store.listRuns(job.id).find((r) => r.evt === 'finish'))
+    assert.equal(done.status, 'succeeded', `${done.error || ''}\n${done.outputHead || ''}`)
+  } finally {
+    restore()
+  }
+})
+
+test('负控：预检按选定 route 计算，别的 route 的凭据不能顶替', async (t) => {
+  const cfg = makeCfg()
+  const { store } = await applyPlugin(t, cfg)
+  // deepseek-official 需要 DEEPSEEK_API_KEY：只给 LOS 时必须 skip。
+  let restore = setTemporaryEnv({
+    LOS_AUTH_TOKEN: 'fake-los-token',
+    DEEPSEEK_API_KEY: undefined,
+  })
+  try {
+    const job = makeJob({
+      prompt: 'should never run',
+      model: { provider: 'deepseek-official', model: 'deepseek-chat' },
+      maxAttempts: 1,
+    })
+    store.upsertJob(job)
+    const done = await waitFor(() => store.listRuns(job.id).find((r) => r.evt === 'finish'))
+    assert.equal(done.status, 'skipped')
+    assert.equal(done.skippedReason, 'missing_credential')
+    assert.equal(done.exitCode, undefined, '预检必须先于 spawn 拦下')
+    assert.equal(done.outputHead, '', '子进程不应启动')
+  } finally {
+    restore()
+  }
+  // los 需要 LOS_AUTH_TOKEN：只给 DEEPSEEK_API_KEY 时同样必须 skip。
+  restore = setTemporaryEnv({
+    LOS_AUTH_TOKEN: undefined,
+    DEEPSEEK_API_KEY: 'fake-deepseek-key',
+  })
+  try {
+    const job = makeJob({
+      prompt: 'should never run',
+      model: { provider: 'los', model: 'kimi' },
+      maxAttempts: 1,
+    })
+    store.upsertJob(job)
+    const done = await waitFor(() => store.listRuns(job.id).find((r) => r.evt === 'finish'))
+    assert.equal(done.status, 'skipped')
+    assert.equal(done.skippedReason, 'missing_credential')
+    assert.equal(done.exitCode, undefined)
+    assert.equal(done.outputHead, '')
+  } finally {
+    restore()
+  }
+})
+
+test('assert 入口保持最小环境：拿不到 headless 专属路由凭据', async (t) => {
+  const cfg = makeCfg()
+  const { store } = await applyPlugin(t, cfg)
+  const restore = setTemporaryEnv({
+    LOS_AUTH_TOKEN: 'fake-los-token',
+    DEEPSEEK_API_KEY: 'fake-deepseek-key',
+    CANARY_API_TOKEN: 'fake-canary',
+    FAKE_ALLOWED: 'ok',
+  })
+  try {
+    const job = makeJob({
+      prompt: '__CREDENV__ __CREDENV_EXPECT__:LOS_AUTH_TOKEN __CREDENV_FORBID__:DEEPSEEK_API_KEY,CANARY_API_TOKEN',
+      model: { provider: 'los', model: 'kimi' },
+      maxAttempts: 1,
+      assertCmd: 'test -z "$LOS_AUTH_TOKEN" && test -z "$DEEPSEEK_API_KEY" && test -z "$CANARY_API_TOKEN" '
+        + '&& test "$FAKE_ALLOWED" = ok && test -n "$DSH_SCHED_RUN_KEY" && test -n "$DSH_SCHED_JOB_ID"',
+    })
+    store.upsertJob(job)
+    const done = await waitFor(() => store.listRuns(job.id).find((r) => r.evt === 'finish'))
+    assert.equal(done.status, 'succeeded', `${done.error || ''}\n${done.outputHead || ''}`)
+  } finally {
+    restore()
+  }
+})
+
+test('告警入口保持最小环境：不拿路由凭据，仍保留普通变量与 FEISHU_PUSH_STATE_DIR', async (t) => {
+  const cfg = makeCfg({ alertOnConsecutiveFailures: 1, maxAttempts: 1 })
+  const { store } = await applyPlugin(t, cfg)
+  const alertDir = mkdtempSync(join(tmpdir(), 'sched-alert-'))
+  const probe = join(alertDir, 'alert-env.txt')
+  const script = join(alertDir, 'fake-feishu-push.sh')
+  writeFileSync(script, [
+    '#!/bin/bash',
+    '{',
+    '  echo "LOS_AUTH_TOKEN=${LOS_AUTH_TOKEN+set}"',
+    '  echo "DEEPSEEK_API_KEY=${DEEPSEEK_API_KEY+set}"',
+    '  echo "CANARY_API_TOKEN=${CANARY_API_TOKEN+set}"',
+    '  echo "FAKE_ALLOWED=${FAKE_ALLOWED+set}"',
+    '  echo "FEISHU_PUSH_STATE_DIR=${FEISHU_PUSH_STATE_DIR+set}"',
+    '  echo "DSH_SCHED_RUN_KEY=${DSH_SCHED_RUN_KEY+set}"',
+    '} > "$ALERT_PROBE_FILE"',
+    'exit 0',
+    '',
+  ].join('\n'), { mode: 0o755 })
+  const restore = setTemporaryEnv({
+    DSH_SCHEDULER_ALERT_SCRIPT: script,
+    ALERT_PROBE_FILE: probe,
+    LOS_AUTH_TOKEN: 'fake-los-token',
+    DEEPSEEK_API_KEY: 'fake-deepseek-key',
+    CANARY_API_TOKEN: 'fake-canary',
+    FAKE_ALLOWED: 'ok',
+  })
+  try {
+    const job = makeJob({ prompt: 'fail __FAIL__ now', maxAttempts: 1 })
+    store.upsertJob(job)
+    const done = await waitFor(() => store.listRuns(job.id).find((r) => r.evt === 'finish'))
+    assert.equal(done.status, 'failed')
+    await waitFor(() => existsSync(probe) && store.getJob(job.id)?.alertedFailures === 1)
+    const dump = readFileSync(probe, 'utf8')
+    for (const line of [
+      'LOS_AUTH_TOKEN=',
+      'DEEPSEEK_API_KEY=',
+      'CANARY_API_TOKEN=',
+      'FAKE_ALLOWED=set',
+      'FEISHU_PUSH_STATE_DIR=set',
+      'DSH_SCHED_RUN_KEY=',
+    ]) {
+      assert.ok(dump.includes(`${line}\n`), `alert env expected "${line}", got:\n${dump}`)
+    }
+  } finally {
+    restore()
+  }
+})
+
+test('模型 patch 写入失败：显式模型作业明确 failed，不 spawn 默认模型错配凭据', async (t) => {
+  const cfg = makeCfg()
+  const { store } = await applyPlugin(t, cfg)
+  // 用普通文件占住 tmp 目录路径：任何 uid 下 mkdirSync(tmp) 都会失败（不依赖权限位）。
+  writeFileSync(join(cfg.dataDir, 'tmp'), 'not a directory')
+  const restore = setTemporaryEnv({
+    LOS_AUTH_TOKEN: 'fake-los-token',
+    FAKE_ALLOWED: 'ok',
+  })
+  try {
+    const job = makeJob({
+      prompt: '__CREDENV__ __CREDENV_EXPECT__:LOS_AUTH_TOKEN __CREDENV_FORBID__:CANARY_API_TOKEN',
+      model: { provider: 'los', model: 'kimi' },
+      maxAttempts: 1,
+    })
+    store.upsertJob(job)
+    const done = await waitFor(() => store.listRuns(job.id).find((r) => r.evt === 'finish'))
+    assert.equal(done.status, 'failed')
+    assert.match(done.error || '', /model override failed/)
+    assert.match(done.error || '', /los\/kimi/)
+    assert.equal(done.exitCode, undefined, 'patch 失败必须先于 spawn')
+    assert.equal(done.outputHead, '', '子进程不应启动')
+  } finally {
+    restore()
+  }
+})
+
+test('模型 patch 渲染失败：显式模型作业明确 failed，不降级到默认模型', async (t) => {
+  const cfg = makeCfg()
+  const { store } = await applyPlugin(t, cfg)
+  const restore = setTemporaryEnv({
+    LOS_AUTH_TOKEN: 'fake-los-token',
+    FAKE_ALLOWED: 'ok',
+  })
+  try {
+    // 绕过 normalizeJob 直接写入非法 model（模拟旧台账/坏数据）：provider 可识别
+    // 但 model 为空 ⇒ renderModelOverridePatch 抛错。
+    const job = makeJob({
+      prompt: '__CREDENV__ __CREDENV_EXPECT__:LOS_AUTH_TOKEN __CREDENV_FORBID__:CANARY_API_TOKEN',
+      model: { provider: 'los', model: '   ' },
+      maxAttempts: 1,
+    })
+    store.upsertJob(job)
+    const done = await waitFor(() => store.listRuns(job.id).find((r) => r.evt === 'finish'))
+    assert.equal(done.status, 'failed')
+    assert.match(done.error || '', /model override failed/)
+    assert.match(done.error || '', /cannot render model override patch/)
+    assert.equal(done.exitCode, undefined, 'patch 失败必须先于 spawn')
+    assert.equal(done.outputHead, '', '子进程不应启动')
+  } finally {
+    restore()
+  }
+})
+
+test('未声明 model：不生成 patch、不选 route 凭据，以 headless 默认模型一致运行', async (t) => {
+  const cfg = makeCfg()
+  const { store } = await applyPlugin(t, cfg)
+  const restore = setTemporaryEnv({
+    LOS_AUTH_TOKEN: 'fake-los-token',
+    DEEPSEEK_API_KEY: 'fake-deepseek-key',
+    CANARY_API_TOKEN: 'fake-canary',
+    FAKE_ALLOWED: 'ok',
+  })
+  try {
+    const job = makeJob({
+      prompt: '__CREDENV__ __CREDENV_FORBID__:LOS_AUTH_TOKEN,DEEPSEEK_API_KEY,CANARY_API_TOKEN',
+      maxAttempts: 1,
+    })
+    store.upsertJob(job)
+    const done = await waitFor(() => store.listRuns(job.id).find((r) => r.evt === 'finish'))
+    assert.equal(done.status, 'succeeded', `${done.error || ''}\n${done.outputHead || ''}`)
+  } finally {
+    restore()
+  }
 })
 
 test('作业级预算覆盖全局：timeoutMs=2000 的作业在 2s 被杀，而不是等到全局 10s', async (t) => {
