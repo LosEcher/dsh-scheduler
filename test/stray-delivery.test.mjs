@@ -119,6 +119,19 @@ test('2026-12-04 事故形态：memory-inject-observe / memory-console 豁免，
   })
 })
 
+test('resolveConfig：默认交付目录是 scheduler 专属目录（与旧共享目录隔离）', () => {
+  const { resolveConfig } = mod
+  const dshHome = process.env.DSH_HOME ?? `${process.env.HOME}/.dsh`
+  const c = resolveConfig({})
+  assert.equal(c.deliveryStateDir, `${dshHome}/scheduler-reports/.feishu-push-dsh`)
+  assert.notEqual(c.deliveryStateDir, `${dshHome}/scheduler-reports/.feishu-push`)
+  assert.notEqual(c.deliveryStateDir, `${dshHome}/storages/feishu-push`)
+  assert.equal(
+    resolveConfig({ deliveryStateDir: '/tmp/custom-state' }).deliveryStateDir,
+    '/tmp/custom-state',
+  )
+})
+
 test('resolveConfig：显式配置覆盖默认；空数组=有意关闭豁免；脏值被过滤', () => {
   const { resolveConfig } = mod
   assert.deepEqual(

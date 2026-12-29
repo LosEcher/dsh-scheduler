@@ -166,10 +166,14 @@ export const Config = Schema.object({
   assertTimeoutMs: Schema.number().min(1_000).max(10 * 60_000).default(60_000),
   /**
    * 投递状态目录：与 ~/.dsh/scripts/feishu-push.sh 的 --key 状态目录同源
-   * （脚本默认 $DSH_HOME/storages/feishu-push）。scheduler 从这里**派生**交付事实
+   * （脚本默认 $DSH_HOME/scheduler-reports/.feishu-push-dsh）。scheduler 从这里**派生**交付事实
    * （`<sha256(key) 前16位>.sent`），把「这次触发到底推了几条」变成台账里可查的
    * 事件，而不是只验「报告文件存在」（2026-10-03 重复推送复盘：7 起重复全在
    * assert 的盲区里）。
+   *
+   * 2026-12-30 起该目录是 scheduler 的**专属目录**：非 DSH 写者迁移到
+   * ~/.dsh/storages/feishu-push-writers/<writer>，旧共享目录
+   * ~/.dsh/scheduler-reports/.feishu-push 冻结保留观察，不再参与越界扫描。
    */
   deliveryStateDir: Schema.string(),
   /**
@@ -222,7 +226,7 @@ export function resolveConfig(config) {
     dispatchJitterMaxMs: config.dispatchJitterMaxMs ?? 3 * 60_000,
     maxRuns: config.maxRuns ?? 5000,
     assertTimeoutMs: config.assertTimeoutMs ?? 60_000,
-    deliveryStateDir: config.deliveryStateDir ?? `${dshHome}/storages/feishu-push`,
+    deliveryStateDir: config.deliveryStateDir ?? `${dshHome}/scheduler-reports/.feishu-push-dsh`,
     externalDeliveryPrefixes: Array.isArray(config.externalDeliveryPrefixes)
       ? config.externalDeliveryPrefixes.filter((p) => typeof p === 'string' && p.length > 0)
       : DEFAULT_EXTERNAL_DELIVERY_PREFIXES,
